@@ -13,9 +13,9 @@ import {
 } from "openai/resources";
 import { parse } from "yaml";
 import z from "zod";
-import _ from "lodash";
 import { randomUUID } from "node:crypto";
 import mustache from "mustache";
+import { scoreAssistantMessage, type AssertionResult } from "../scoring.js";
 
 const ToolMessageSchema = z.object({
   role: z.literal("tool"),
@@ -62,29 +62,7 @@ const TestCaseSchema = z
 
 type TestCaseAssertionResult = {
   name: string;
-} & (PassedResult | FailedResult | ErrorResult);
-
-type PassedResult = { status: "passed" };
-
-type ErrorResult = { status: "error"; errorMessage: string };
-
-type FailedResult = { status: "failed" } & (
-  | MessageMismatch
-  | ToolMismatch
-  | ParametersMismatch
-);
-
-type MessageMismatch = {
-  type: "message";
-  expected: "tool_call";
-  actual: string;
-};
-type ToolMismatch = { type: "tool"; expected: string; actual: string };
-type ParametersMismatch = {
-  type: "parameters";
-  expected: Record<string, unknown>;
-  actual: Record<string, unknown>;
-};
+} & AssertionResult;
 
 type Assistant = "anthropic/claude" | "openai/chatgpt" | "mistral/le-chat";
 const ASSISTANT_CONFIGS: Record<
@@ -299,7 +277,14 @@ export default class Run extends Command {
                 },
               })),
             ],
-          });
+          }).catch(
+            (error): TestCaseAssertionResult => ({
+              name,
+              status: "error",
+              errorMessage:
+                error instanceof Error ? error.message : String(error),
+            })
+          );
 
           this.log(
             [
@@ -379,6 +364,11 @@ export default class Run extends Command {
             (test) => test.status === "failed" && test.type === "parameters"
           ).length
         } test(s) used the wrong set of parameters`,
+        `⚠️ ${
+          this.testCaseAssertionResults.filter(
+            ({ status }) => status === "error"
+          ).length
+        } test(s) errored and could not be evaluated`,
       ].join("\n")
     );
   }
@@ -443,43 +433,11 @@ export default class Run extends Command {
       ],
     });
 
-    const toolCall = response.choices[0].message.tool_calls?.[0];
-    if (!toolCall || toolCall.type !== "function") {
-      return {
-        name,
-        status: "failed",
-        type: "message",
-        actual: response.choices[0].message.content!,
-        expected: "tool_call",
-      };
-    }
+    const result = scoreAssistantMessage(
+      response.choices[0].message,
+      expectedToolCall
+    );
 
-    const actualToolName = toolCall.function.name;
-    if (toolCall.function.name !== expectedToolCall.toolName) {
-      return {
-        name,
-        status: "failed",
-        type: "tool",
-        actual: actualToolName,
-        expected: expectedToolCall.toolName,
-      };
-    }
-
-    const actualToolParameters = JSON.parse(toolCall.function.arguments);
-    if (
-      !Object.entries(expectedToolCall.parameters).every(([key, value]) =>
-        _.isEqual(actualToolParameters[key], value)
-      )
-    ) {
-      return {
-        name,
-        status: "failed",
-        type: "parameters",
-        actual: actualToolParameters,
-        expected: expectedToolCall.parameters,
-      };
-    }
-
-    return { name, status: "passed" };
+    return { name, ...result };
   }
 }
